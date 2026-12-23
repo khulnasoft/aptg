@@ -11,6 +11,7 @@ use warp::http::Response as HttpResponse;
 use warp::hyper::Body;
 use xz2::read::XzDecoder;
 
+use crate::verify::gpg::GpgVerifier;
 use crate::verify::hashes::HashVerifier;
 
 const TIMEOUT_INRELEASE_RELEASE: u64 = 10;
@@ -185,7 +186,13 @@ impl MirrorFetcher {
         let max_interval = Duration::from_secs(5);
 
         for attempt in 0..MAX_RETRIES {
-            match self.client.get(format!("{}{}", url, path)).send().await {
+            match self
+                .client
+                .get(format!("{}{}", url, path))
+                .timeout(Duration::from_secs(self.get_timeout_for_path(path)))
+                .send()
+                .await
+            {
                 Ok(resp) => {
                     if resp.status().is_success() {
                         return Ok(resp);
@@ -373,46 +380,118 @@ impl MirrorFetcher {
     pub async fn fetch_with_hash_validation(
         &self,
         path: &str,
-        suite: &str,
+        configured_suite: &str,
+        allowed_suites: &[String],
+        gpg_verifier: &GpgVerifier,
     ) -> Result<FetchedResponse> {
         let file_name = self.get_file_name(path);
         let component = self.extract_component(path);
         let arch = self.extract_arch(&file_name);
-        let packages_path = format!("/debian/dists/{suite}/{component}/binary-{arch}/Packages.xz");
 
         info!(
             "Fetching with hash validation for path: {}, file_name: {}",
             path, file_name
         );
 
-        let cache_key = format!("{suite}/{component}/binary-{arch}/Packages");
-        let hashes = match self.packages_cache.get(&cache_key).await {
-            Some(h) => {
-                info!("Using cached Packages hashes for {}", cache_key);
-                h
-            }
-            None => {
-                let packages_compressed = match self.fetch_release(&packages_path).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return Err(anyhow!(
-                            "Failed to fetch Packages file for hash validation: {}",
-                            e
-                        ));
-                    }
-                };
-                let packages_content =
-                    String::from_utf8(Self::decompress_xz(&packages_compressed)?)
-                        .map_err(|e| anyhow!("Packages file is not valid UTF-8: {}", e))?;
-                let hashes = self.find_all_hashes_in_packages(&packages_content);
-                self.packages_cache.insert(cache_key, hashes.clone()).await;
-                hashes
-            }
-        };
+        let mut suites = allowed_suites.to_vec();
+        if suites.is_empty() {
+            suites.push(configured_suite.to_string());
+        } else if !suites.iter().any(|suite| suite == configured_suite) {
+            suites.insert(0, configured_suite.to_string());
+        }
 
-        let expected_hash = hashes
-            .get(file_name.as_str())
-            .ok_or_else(|| anyhow!("No hash found for {} in Packages", file_name))?;
+        let mut expected_hash = None;
+        let mut no_hash_for_file = false;
+        for suite in suites {
+            let packages_path =
+                format!("/debian/dists/{suite}/{component}/binary-{arch}/Packages.xz");
+            let cache_key = format!("{suite}/{component}/binary-{arch}/Packages");
+
+            let hashes = match self.packages_cache.get(&cache_key).await {
+                Some(h) => h,
+                None => {
+                    let inrelease_path = format!("/debian/dists/{suite}/InRelease");
+                    let inrelease = match self.fetch_release(&inrelease_path).await {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            warn!("Failed to fetch InRelease for {}: {}", suite, e);
+                            continue;
+                        }
+                    };
+                    match gpg_verifier.verify_inrelease(&inrelease) {
+                        Ok(result) if result.valid => {}
+                        Ok(result) => {
+                            warn!(
+                                "InRelease verification failed for {}: {}",
+                                suite,
+                                result
+                                    .error_message
+                                    .unwrap_or_else(|| "unknown error".into())
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!("InRelease verification error for {}: {}", suite, e);
+                            continue;
+                        }
+                    }
+                    let inrelease_content = match String::from_utf8(inrelease) {
+                        Ok(content) => content,
+                        Err(_) => {
+                            warn!("InRelease is not valid UTF-8 for {}", suite);
+                            continue;
+                        }
+                    };
+                    let release_hashes =
+                        match HashVerifier::parse_release_hashes(&inrelease_content) {
+                            Ok(hashes) => hashes,
+                            Err(e) => {
+                                warn!("Failed to parse InRelease hashes for {}: {}", suite, e);
+                                continue;
+                            }
+                        };
+                    let packages_compressed = match self.fetch_release(&packages_path).await {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            warn!("Failed to fetch Packages for {}: {}", suite, e);
+                            continue;
+                        }
+                    };
+                    let release_filename = format!("{component}/binary-{arch}/Packages.xz");
+                    if let Err(e) = HashVerifier::verify_file_against_release(
+                        &packages_compressed,
+                        &release_filename,
+                        &release_hashes,
+                    ) {
+                        warn!("Packages.xz verification failed for {}: {}", suite, e);
+                        continue;
+                    }
+                    let packages_content =
+                        String::from_utf8(Self::decompress_xz(&packages_compressed)?)
+                            .map_err(|e| anyhow!("Packages file is not valid UTF-8: {}", e))?;
+                    let hashes = self.find_all_hashes_in_packages(&packages_content);
+                    self.packages_cache.insert(cache_key, hashes.clone()).await;
+                    hashes
+                }
+            };
+
+            if let Some(hash) = hashes.get(file_name.as_str()) {
+                expected_hash = Some(hash.clone());
+                break;
+            }
+            no_hash_for_file = true;
+        }
+
+        let expected_hash = expected_hash.ok_or_else(|| {
+            if no_hash_for_file {
+                anyhow!(
+                    "No hash found for {} in permitted suite Packages indexes",
+                    file_name
+                )
+            } else {
+                anyhow!("No verified Packages index available for {}", file_name)
+            }
+        })?;
 
         let _timeout = self.get_timeout_for_path(path);
         let _max_size = self.get_max_size_for_path(path);
@@ -457,7 +536,7 @@ impl MirrorFetcher {
                 continue;
             }
 
-            if let Err(e) = HashVerifier::verify_package_hash(&bytes, expected_hash) {
+            if let Err(e) = HashVerifier::verify_package_hash(&bytes, &expected_hash) {
                 warn!("Hash validation failed for {}: {}", file_name, e);
                 last_error = Some(e);
                 continue;

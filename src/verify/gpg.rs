@@ -223,6 +223,8 @@ impl GpgVerifier {
         let mut signature_date = String::new();
         let mut bad_messages: Vec<String> = Vec::new();
         let mut saw_valuable = false;
+        let mut saw_goodsig = false;
+        let mut saw_validsig = false;
 
         for line in status.lines() {
             let mut parts = line.split_whitespace();
@@ -237,6 +239,7 @@ impl GpgVerifier {
             match keyword {
                 "GOODSIG" => {
                     saw_valuable = true;
+                    saw_goodsig = true;
                     if let Some(key_id) = parts.next() {
                         if good_key_ids.is_empty() {
                             signature_date = parts.next().unwrap_or("").to_string();
@@ -246,6 +249,7 @@ impl GpgVerifier {
                 }
                 "VALIDSIG" => {
                     saw_valuable = true;
+                    saw_validsig = true;
                     if let Some(fpr) = parts.next() {
                         if primary_fingerprint.is_none() && fpr.len() == 40 {
                             primary_fingerprint = Some(fpr.to_string());
@@ -257,11 +261,7 @@ impl GpgVerifier {
                     bad_messages.push(format!("bad signature from key {key_id}"));
                 }
                 "ERRSIG" => {
-                    // A key absent from the keyring is not a bad signature;
-                    // the primary signature may still be good (e.g. InRelease
-                    // carries multiple signatures and only some subkeys are
-                    // imported). Treat it as informational, not a failure.
-                    saw_valuable = true;
+                    // ERRSIG means the signing key is unknown and proves nothing.
                 }
                 "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
                     let key_id = parts.next().unwrap_or("unknown").to_string();
@@ -281,7 +281,18 @@ impl GpgVerifier {
             });
         }
 
-        if !saw_valuable {
+        let matching_valid_sig = primary_fingerprint.as_ref().is_some_and(|fingerprint| {
+            good_key_ids
+                .iter()
+                .any(|key_id| fingerprint.ends_with(key_id) || key_id.ends_with(fingerprint))
+        });
+        if !saw_valuable
+            || !saw_goodsig
+            || !saw_validsig
+            || !matching_valid_sig
+            || good_key_ids.is_empty()
+            || primary_fingerprint.is_none()
+        {
             return Ok(GpgVerificationResult {
                 valid: false,
                 key_id: None,
