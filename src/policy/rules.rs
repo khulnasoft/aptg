@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::info;
 use warp::http::Method;
@@ -92,13 +93,18 @@ impl RateLimiter {
         let mut requests = self.requests.write().await;
         let now = Instant::now();
         let one_minute_ago = now - Duration::from_secs(60);
+        let one_second_ago = now - Duration::from_secs(1);
 
         let client_requests = requests
             .entry(client_ip.to_string())
             .or_insert_with(Vec::new);
         client_requests.retain(|&t| t > one_minute_ago);
 
-        if client_requests.len() >= self.burst_size {
+        let recent = client_requests
+            .iter()
+            .filter(|&&timestamp| timestamp > one_second_ago)
+            .count();
+        if recent >= self.burst_size {
             return Err(anyhow!(
                 "Rate limit exceeded for client {}: burst size {} reached",
                 client_ip,
@@ -129,7 +135,14 @@ pub struct PolicyEngine {
     rate_limiter: RateLimiter,
     banlist: HashSet<String>,
     banned_until: HashMap<String, Instant>,
+    banned_until_epoch: HashMap<String, u64>,
     banlist_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct SavedBan {
+    ip: String,
+    expires_at_epoch: u64,
 }
 
 impl Default for PolicyEngine {
@@ -172,6 +185,7 @@ impl PolicyEngine {
             rate_limiter,
             banlist: HashSet::new(),
             banned_until: HashMap::new(),
+            banned_until_epoch: HashMap::new(),
             banlist_path,
         };
         engine.load_banlist();
@@ -219,6 +233,7 @@ impl PolicyEngine {
                         banned_until
                     ));
                 }
+                return Ok(());
             }
             return Err(anyhow!("Client {} is banned", client_ip));
         }
@@ -229,6 +244,14 @@ impl PolicyEngine {
         self.banlist.insert(ip.to_string());
         self.banned_until
             .insert(ip.to_string(), Instant::now() + duration);
+        let expires_at_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(duration.as_secs());
+        self.banned_until_epoch
+            .insert(ip.to_string(), expires_at_epoch);
+        let _ = self.save_banlist();
         self.rate_limiter.requests.write().await.remove(ip);
         info!("Client {} banned for {:?}", ip, duration);
     }
@@ -236,22 +259,25 @@ impl PolicyEngine {
     pub async fn unban_client(&mut self, ip: &str) {
         self.banlist.remove(ip);
         self.banned_until.remove(ip);
+        self.banned_until_epoch.remove(ip);
         self.rate_limiter.requests.write().await.remove(ip);
         info!("Client {} unbanned", ip);
         let _ = self.save_banlist();
     }
 
     fn save_banlist(&self) -> Result<()> {
-        let active: Vec<String> = self
-            .banlist
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let active: Vec<SavedBan> = self
+            .banned_until_epoch
             .iter()
-            .filter(|ip| {
-                self.banned_until
-                    .get(*ip)
-                    .map(|until| Instant::now() < *until)
-                    .unwrap_or(true)
+            .filter(|(_, expires_at)| **expires_at > now)
+            .map(|(ip, expires_at)| SavedBan {
+                ip: ip.clone(),
+                expires_at_epoch: *expires_at,
             })
-            .cloned()
             .collect();
         let json = serde_json::to_string(&active)?;
         std::fs::write(&self.banlist_path, json)?;
@@ -262,15 +288,27 @@ impl PolicyEngine {
         let Ok(json) = std::fs::read_to_string(&self.banlist_path) else {
             return;
         };
-        let Ok(ips): Result<Vec<String>, _> = serde_json::from_str(&json) else {
-            return;
-        };
-        let now = Instant::now();
-        for ip in ips {
-            if let Some(until) = self.banned_until.get(&ip) {
-                if now < *until {
-                    self.banlist.insert(ip);
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Ok(saved) = serde_json::from_str::<Vec<SavedBan>>(&json) {
+            for ban in saved {
+                if ban.expires_at_epoch <= now_epoch {
+                    continue;
                 }
+                let remaining = Duration::from_secs(ban.expires_at_epoch - now_epoch);
+                self.banlist.insert(ban.ip.clone());
+                self.banned_until
+                    .insert(ban.ip.clone(), Instant::now() + remaining);
+                self.banned_until_epoch.insert(ban.ip, ban.expires_at_epoch);
+            }
+            return;
+        }
+        // Backward compatibility for the previous IP-only format.
+        if let Ok(ips) = serde_json::from_str::<Vec<String>>(&json) {
+            for ip in ips {
+                self.banlist.insert(ip);
             }
         }
     }
@@ -288,6 +326,10 @@ impl PolicyEngine {
         self.denied_packages = config.deny.packages.iter().cloned().collect();
         let _ = self.save_banlist();
         info!("Policy configuration reloaded");
+    }
+
+    pub fn allowed_suites(&self) -> Vec<String> {
+        self.allowed_suites.iter().cloned().collect()
     }
 
     fn check_release_policy(&self, path: &DebianPath) -> Result<()> {

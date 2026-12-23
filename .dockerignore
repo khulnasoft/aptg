@@ -1,4 +1,15 @@
 target/
+.git/
+.gitignore
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+**/.env
+**/.env.*
+**/.git-credentials
+**/.npmrc
 *.rs.bk
 *.toml.bk
 *.log

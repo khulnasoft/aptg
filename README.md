@@ -1,12 +1,24 @@
 # aptg
 
-[![CI](https://github.com/mdselim606570-cloud/aptg/workflows/Rust%20CI/badge.svg)](https://github.com/mdselim606570-cloud/aptg/actions)
-[![Docker Build](https://github.com/mdselim606570-cloud/aptg/workflows/Docker%20Build/badge.svg)](https://github.com/mdselim606570-cloud/aptg/pkgs/container/aptg)
+[![CI](https://github.com/khulnasoft/aptg/actions/workflows/ci.yml/badge.svg)](https://github.com/khulnasoft/aptg/actions/workflows/ci.yml)
+[![Docker Build](https://github.com/khulnasoft/aptg/actions/workflows/ci.yml/badge.svg)](https://github.com/khulnasoft/aptg/pkgs/container/aptg)
 [![Crates.io](https://img.shields.io/crates/v/aptg.svg)](https://crates.io/crates/aptg)
 [![Rust](https://img.shields.io/badge/rust-1.88+-934488?logo=rust)](https://www.rust-lang.org)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://opensource.org/licenses/MIT)
 
 A secure, Rust-based Debian mirror redirector with GPG verification, hash validation, smart caching, and policy enforcement.
+
+## systemd installation
+
+Before starting `aptg.service`, create the dedicated account and state directory on the host:
+
+```bash
+sudo groupadd --system aptg
+sudo useradd --system --gid aptg --home-dir /var/lib/aptg --shell /usr/sbin/nologin aptg
+sudo install -d -o aptg -g aptg -m 0750 /var/lib/aptg
+sudo install -d -o aptg -g aptg -m 0750 /var/log/aptg
+sudo install -d -o root -g root -m 0755 /etc/aptg
+```
 
 ## Architecture
 
@@ -143,13 +155,13 @@ architectures = ["i386", "armhf"]
 
 ```bash
 # View audit logs
-tail -f /var/log/aptg.log
+tail -f /var/log/aptg/aptg.log
 
 # Monitor cache hits
-grep "Cache hit" /var/log/aptg.log
+grep "Cache hit" /var/log/aptg/aptg.log
 
 # Check policy violations
-grep "Policy violation" /var/log/aptg.log
+grep "Policy violation" /var/log/aptg/aptg.log
 ```
 
 ## Production Deployment
@@ -157,7 +169,7 @@ grep "Policy violation" /var/log/aptg.log
 ### Docker
 ```bash
 docker build -t aptg .
-docker run -p 8080:8080 -v $(pwd)/config.toml:/etc/aptg/config.toml aptg --config /etc/aptg/config.toml
+docker run -p 8080:8080 -v $(pwd)/config.toml:/app/config.toml aptg --config /app/config.toml
 ```
 
 ### Systemd
@@ -206,6 +218,6 @@ To report a vulnerability, see [Security Policy](SECURITY.md).
 
 ## Support
 
-- [Bug Reports](https://github.com/mdselim606570-cloud/aptg/issues/new/choose)
+- [Bug Reports](https://github.com/khulnasoft/aptg/issues/new/choose)
 - Check audit logs for troubleshooting
 - Review configuration documentation

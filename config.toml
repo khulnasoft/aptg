@@ -5,6 +5,7 @@ host = "0.0.0.0"
 port = 8080
 https_port = 8443
 enable_https = true
+trusted_proxies = []
 
 [tls]
 # Server certificate and key
@@ -44,7 +45,7 @@ ban_duration_seconds = 300
 
 [audit]
 log_level = "info"
-log_file = "/var/log/aptg.log"
+log_file = "/var/log/aptg/aptg.log"
 
 [verification]
 gpg_keyring_path = "/etc/debian-archive-keyring.gpg"

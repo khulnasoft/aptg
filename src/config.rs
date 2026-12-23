@@ -14,6 +14,8 @@ pub struct ServerConfig {
     pub port: u16,
     pub https_port: u16,
     pub enable_https: bool,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -166,6 +168,7 @@ host = "0.0.0.0"
 port = 9090
 https_port = 9443
 enable_https = false
+trusted_proxies = ["127.0.0.1"]
 
 [tls]
 cert_path = "c.pem"

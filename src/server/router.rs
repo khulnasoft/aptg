@@ -53,6 +53,15 @@ fn with_metrics<T: Clone + Send + Sync>(
     warp::any().map(move || item.clone())
 }
 
+fn with_app_config(
+    item: Arc<tokio::sync::RwLock<config::AppConfig>>,
+) -> impl Filter<
+    Extract = (Arc<tokio::sync::RwLock<config::AppConfig>>,),
+    Error = std::convert::Infallible,
+> + Clone {
+    warp::any().map(move || item.clone())
+}
+
 fn with_suite(
     suite: String,
 ) -> impl Filter<Extract = (String,), Error = std::convert::Infallible> + Clone {
@@ -90,6 +99,8 @@ pub async fn build_routes(
         .and(with_audit(audit.clone()))
         .and(with_gpg_verifier(gpg_verifier.clone()))
         .and(with_geo_policy(geo_policy_engine.clone()))
+        .and(with_metrics(metrics.clone()))
+        .and(with_app_config(app_config.clone()))
         .and_then(handle_debian_request);
 
     let health_routes = build_health_routes(
@@ -110,7 +121,6 @@ pub fn build_health_routes(
 ) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
     let health = warp::path("healthz")
         .and(warp::get())
-        .and(with_metrics(metrics.clone()))
         .and_then(handle_health);
 
     let ready = warp::path("readyz")
@@ -118,7 +128,6 @@ pub fn build_health_routes(
         .and(with_cache(cache.clone()))
         .and(with_fetcher(fetcher.clone()))
         .and(with_gpg_verifier(gpg_verifier.clone()))
-        .and(with_metrics(metrics.clone()))
         .and_then(handle_ready);
 
     let prometheus = warp::path("metrics")
@@ -129,8 +138,7 @@ pub fn build_health_routes(
     health.or(ready).or(prometheus)
 }
 
-async fn handle_health(metrics: Arc<MetricsCollector>) -> Result<impl Reply, Rejection> {
-    metrics.increment_total_requests().await;
+async fn handle_health() -> Result<impl Reply, Rejection> {
     Ok(warp::reply::with_status(
         warp::reply::json(&serde_json::json!({
             "status": "ok",
@@ -144,10 +152,7 @@ async fn handle_ready(
     cache: Arc<CacheManager>,
     fetcher: Arc<MirrorFetcher>,
     gpg_verifier: Arc<GpgVerifier>,
-    metrics: Arc<MetricsCollector>,
 ) -> Result<impl Reply, Rejection> {
-    metrics.increment_total_requests().await;
-
     let cache_ok = cache.is_ready().await;
     let fetcher_ok = fetcher.is_ready();
     let keyring_ok = Path::new(gpg_verifier.keyring_path()).exists()
@@ -202,17 +207,21 @@ async fn handle_debian_request(
     audit: Arc<AuditLogger>,
     gpg_verifier: Arc<GpgVerifier>,
     geo_policy_engine: Arc<GeoPolicyEngine>,
+    metrics: Arc<MetricsCollector>,
+    app_config: Arc<tokio::sync::RwLock<config::AppConfig>>,
 ) -> Result<Box<dyn Reply + Send>, Rejection> {
     let path = format!("/debian/{}", path_tail.as_str());
 
-    let client_ip = extract_client_ip(&headers, &forwarded_for, remote_addr.as_ref());
+    metrics.increment_total_requests().await;
+    let trusted_proxies = app_config.read().await.server.trusted_proxies.clone();
+    let client_ip = extract_client_ip_trusted(
+        &headers,
+        &forwarded_for,
+        remote_addr.as_ref(),
+        &trusted_proxies,
+    );
 
     audit.log_request(&method, &path, &headers).await;
-
-    if let Some(cached) = cache.get(&path).await {
-        audit.log_cache_hit(&path).await;
-        return Ok(Box::new(cached.into_reply()));
-    }
 
     // A request with no resolvable client IP cannot be attributed, so it is
     // denied. With the socket peer fallback in extract_client_ip this now only
@@ -227,6 +236,7 @@ async fn handle_debian_request(
         None => false,
     };
     if !allowed {
+        metrics.increment_policy_denials().await;
         return Ok(Box::new(warp::reply::with_status(
             warp::reply::json(&serde_json::json!({"error": "Access denied by policy"})),
             warp::http::StatusCode::FORBIDDEN,
@@ -238,6 +248,7 @@ async fn handle_debian_request(
             match action_result.action {
                 crate::geoip::policy::GeoAction::Deny => {
                     audit.log_geoip_denied(ip, &path, "Policy denied").await;
+                    metrics.increment_policy_denials().await;
                     return Ok(Box::new(warp::reply::with_status(
                         warp::reply::json(
                             &serde_json::json!({"error": "Access denied by GeoIP policy"}),
@@ -271,10 +282,20 @@ async fn handle_debian_request(
                 }
             }
         }
+
+        if let Some(cached) = cache.get(&path).await {
+            audit.log_cache_hit(&path).await;
+            metrics.increment_cache_hits().await;
+            return Ok(Box::new(cached.into_reply()));
+        }
+        metrics.increment_cache_misses().await;
     }
 
     let response = if path.ends_with(".deb") {
-        fetcher.fetch_with_hash_validation(&path, &suite).await
+        let allowed_suites = policy_engine.read().await.allowed_suites();
+        fetcher
+            .fetch_with_hash_validation(&path, &suite, &allowed_suites, gpg_verifier.as_ref())
+            .await
     } else {
         fetcher.fetch(&path).await
     };
@@ -285,10 +306,11 @@ async fn handle_debian_request(
 
             let status = response.status;
             let body = response.body;
+            let headers = response.headers;
 
             // Verify signatures BEFORE caching, and fail closed: an error from
             // the verifier must not be treated as "nothing to check".
-            if path.ends_with("InRelease") || path.ends_with("Release") {
+            if path.ends_with("InRelease") {
                 match gpg_verifier.verify_inrelease(&body) {
                     Ok(verification) if verification.valid => {
                         audit.log_verification_success(&path).await;
@@ -299,6 +321,7 @@ async fn handle_debian_request(
                             .as_deref()
                             .unwrap_or("Unknown error");
                         audit.log_verification_failed(&path, error_msg).await;
+                        metrics.increment_verification_failures().await;
                         return Ok(Box::new(warp::reply::with_status(
                             warp::reply::json(
                                 &serde_json::json!({"error": "GPG verification failed"}),
@@ -308,9 +331,55 @@ async fn handle_debian_request(
                     }
                     Err(e) => {
                         audit.log_verification_failed(&path, &e.to_string()).await;
+                        metrics.increment_verification_failures().await;
                         return Ok(Box::new(warp::reply::with_status(
                             warp::reply::json(
                                 &serde_json::json!({"error": "GPG verification error"}),
+                            ),
+                            warp::http::StatusCode::BAD_GATEWAY,
+                        )));
+                    }
+                }
+            } else if path.ends_with("/Release") {
+                let signature_path = format!("{path}.gpg");
+                match fetcher.fetch(&signature_path).await {
+                    Ok(signature) => {
+                        match gpg_verifier.verify_release_with_sig(&body, &signature.body) {
+                            Ok(verification) if verification.valid => {
+                                audit.log_verification_success(&path).await;
+                            }
+                            Ok(verification) => {
+                                let error_msg = verification
+                                    .error_message
+                                    .as_deref()
+                                    .unwrap_or("Unknown error");
+                                audit.log_verification_failed(&path, error_msg).await;
+                                metrics.increment_verification_failures().await;
+                                return Ok(Box::new(warp::reply::with_status(
+                                    warp::reply::json(
+                                        &serde_json::json!({"error": "GPG verification failed"}),
+                                    ),
+                                    warp::http::StatusCode::BAD_GATEWAY,
+                                )));
+                            }
+                            Err(e) => {
+                                audit.log_verification_failed(&path, &e.to_string()).await;
+                                metrics.increment_verification_failures().await;
+                                return Ok(Box::new(warp::reply::with_status(
+                                    warp::reply::json(
+                                        &serde_json::json!({"error": "GPG verification error"}),
+                                    ),
+                                    warp::http::StatusCode::BAD_GATEWAY,
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        audit.log_verification_failed(&path, &e.to_string()).await;
+                        metrics.increment_verification_failures().await;
+                        return Ok(Box::new(warp::reply::with_status(
+                            warp::reply::json(
+                                &serde_json::json!({"error": "Unable to fetch Release.gpg"}),
                             ),
                             warp::http::StatusCode::BAD_GATEWAY,
                         )));
@@ -324,7 +393,7 @@ async fn handle_debian_request(
                     &path,
                     CachedResponse {
                         status,
-                        headers: response.headers,
+                        headers: headers.clone(),
                         body: body.clone(),
                     },
                 )
@@ -332,6 +401,7 @@ async fn handle_debian_request(
 
             let mut reply = warp::reply::Response::new(body.into());
             *reply.status_mut() = status;
+            *reply.headers_mut() = headers;
             Ok(Box::new(reply))
         }
         Err(e) => {
@@ -354,11 +424,34 @@ async fn handle_debian_request(
 /// fallback is what makes aptg usable without a reverse proxy, but it also means
 /// a direct client could spoof its identity via headers unless the deployment
 /// restricts ingress.
+#[cfg(test)]
 fn extract_client_ip(
     headers: &warp::http::HeaderMap,
     forwarded_for: &Option<String>,
     remote_addr: Option<&SocketAddr>,
 ) -> Option<String> {
+    let trusted = remote_addr
+        .map(|peer| vec![peer.ip().to_string()])
+        .unwrap_or_default();
+    extract_client_ip_trusted(headers, forwarded_for, remote_addr, &trusted)
+}
+
+fn extract_client_ip_trusted(
+    headers: &warp::http::HeaderMap,
+    forwarded_for: &Option<String>,
+    remote_addr: Option<&SocketAddr>,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    if let Some(peer) = remote_addr {
+        let peer_ip = peer.ip().to_string();
+        let peer_is_trusted = trusted_proxies
+            .iter()
+            .any(|trusted| trusted.trim() == peer_ip);
+        if !peer_is_trusted {
+            return Some(peer_ip);
+        }
+    }
+
     if let Some(forwarded) = forwarded_for {
         if let Some(first) = forwarded.split(',').next().map(str::trim) {
             if !first.is_empty() {
@@ -387,8 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_is_reachable_without_panicking() {
-        let metrics = Arc::new(MetricsCollector::new());
-        let reply = handle_health(metrics).await.expect("health handler");
+        let reply = handle_health().await.expect("health handler");
         assert_eq!(reply.into_response().status(), warp::http::StatusCode::OK);
     }
 
@@ -482,6 +574,7 @@ mod tests {
                 port: 8080,
                 https_port: 8443,
                 enable_https: false,
+                trusted_proxies: vec![],
             },
             tls: config::TlsConfig {
                 cert_path: "c.pem".into(),
