@@ -49,7 +49,12 @@ async fn main() -> Result<()> {
     );
 
     let cfg = config.read().await;
-    let addr: SocketAddr = ([0, 0, 0, 0], cfg.server.port).into();
+    let ip: std::net::IpAddr = cfg
+        .server
+        .host
+        .parse()
+        .map_err(|e| anyhow!("invalid server.host {:?}: {}", cfg.server.host, e))?;
+    let addr = SocketAddr::new(ip, cfg.server.port);
     info!(
         "Starting aptg on {} (config: {})",
         addr,

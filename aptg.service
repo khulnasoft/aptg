@@ -11,7 +11,6 @@ Group=aptg
 WorkingDirectory=/var/lib/aptg
 EnvironmentFile=-/etc/default/aptg
 ExecStart=/usr/local/bin/aptg --config /etc/aptg/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=30

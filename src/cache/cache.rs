@@ -10,12 +10,15 @@ pub struct CacheManager {
     cache: RwLock<HashMap<String, CacheEntry>>,
     ttl_config: TtlConfig,
     disk_cache_dir: Option<String>,
+    max_bytes: usize,
+    current_bytes: RwLock<usize>,
 }
 
 #[derive(Clone)]
 struct CacheEntry {
     data: CachedResponse,
     created_at: Instant,
+    last_used: Instant,
     ttl: Duration,
 }
 
@@ -76,15 +79,18 @@ impl CacheManager {
             } else {
                 Some(dir.to_string())
             },
+            max_bytes: 512 * 1024 * 1024,
+            current_bytes: RwLock::new(0),
         }
     }
 
     pub async fn get(&self, path: &str) -> Option<CachedResponse> {
-        let cache = self.cache.read().await;
+        let mut cache = self.cache.write().await;
 
-        if let Some(entry) = cache.get(path) {
+        if let Some(entry) = cache.get_mut(path) {
             if entry.created_at.elapsed() < entry.ttl {
                 info!("Cache hit for: {}", path);
+                entry.last_used = Instant::now();
                 return Some(entry.data.clone());
             } else {
                 warn!("Cache expired for: {}", path);
@@ -100,10 +106,37 @@ impl CacheManager {
         let entry = CacheEntry {
             data: data.clone(),
             created_at: Instant::now(),
+            last_used: Instant::now(),
             ttl,
         };
 
         let mut cache = self.cache.write().await;
+        let incoming_bytes = data.body.len();
+        if incoming_bytes > self.max_bytes {
+            warn!(
+                "Response exceeds cache byte budget and will not be cached: {}",
+                path
+            );
+            return;
+        }
+        if let Some(old) = cache.remove(path) {
+            let mut current = self.current_bytes.write().await;
+            *current = current.saturating_sub(old.data.body.len());
+        }
+        let mut current = self.current_bytes.write().await;
+        while *current + incoming_bytes > self.max_bytes {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, entry)| (path.clone(), entry.data.body.len()));
+            if let Some((old_path, old_bytes)) = oldest {
+                cache.remove(&old_path);
+                *current = current.saturating_sub(old_bytes);
+            } else {
+                break;
+            }
+        }
+        *current += incoming_bytes;
         cache.insert(path.to_string(), entry);
         info!("Cached response for: {} (TTL: {:?})", path, ttl);
 
@@ -183,6 +216,7 @@ impl CacheManager {
     pub async fn clear(&self) {
         let mut cache = self.cache.write().await;
         cache.clear();
+        *self.current_bytes.write().await = 0;
         info!("Cache cleared");
 
         if let Some(ref disk_dir) = self.disk_cache_dir {
@@ -206,6 +240,8 @@ impl CacheManager {
 
         for path in &expired_paths {
             if let Some(_entry) = cache.remove(path) {
+                let mut current = self.current_bytes.write().await;
+                *current = current.saturating_sub(_entry.data.body.len());
                 info!("Removing expired cache entry: {}", path);
 
                 if let Some(ref disk_dir) = self.disk_cache_dir {
